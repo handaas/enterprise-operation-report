@@ -27,10 +27,44 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence
 
 from common import REPORT_BANNER, REPORT_TYPE, attach_pagination, call_tool_once, collect_detail_pages, paid_call_scope, json_dumps, load_json_file, print_json
 import mcp_client
+from operation_conclusions import synthesize_operation_conclusions
 from semantic_review import prepare_draft
 from render_report import render_html, render_markdown, html_to_pdf
+from operation_pulse_model import build_operation_pulse_model
+from operation_hygiene import clean_operation_payload, summarize_hygiene
+from operation_cross_probe import probe_operation_capital_vs_risk
+from operation_forensics import build_operation_forensics
+from deliver_operation_workbook import build_operation_workbook
+from deliver_operation_pulse import write_operation_pulse_html
 
 SAMPLE_PATH = pathlib.Path(__file__).resolve().parent.parent / "assets" / "report.example.json"
+
+
+def _safe_filename(name: str) -> str:
+    cleaned = re.sub(r'[\\/:*?"<>|\s]+', "_", str(name or "").strip()).strip("_")
+    return (cleaned or "目标企业")[:40]
+
+
+def generate_deliverables(payload: Dict[str, Any], out_dir: pathlib.Path) -> List[Dict[str, str]]:
+    """Produce 4-Sheet Enterprise Operation Workbook (.xlsx) and Operation Pulse Board HTML."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    subject = payload.get("subject") or {}
+    core = payload.setdefault("core_analysis", {})
+    if "operation_pulse" not in core:
+        core["operation_pulse"] = build_operation_pulse_model(
+            payload, dry_run=bool((payload.get("data_source") or {}).get("dry_run"))
+        )
+    safe_name = _safe_filename(str(subject.get("enterprise") or subject.get("match_raw") or "目标企业"))
+    xlsx_path = out_dir / f"企业经营动态与融资台账_{safe_name}.xlsx"
+    html_path = out_dir / f"企业经营脉搏与资本看板_{safe_name}.html"
+    build_operation_workbook(payload, xlsx_path)
+    write_operation_pulse_html(payload, html_path)
+    deliverables = [
+        {"kind": "xlsx", "title": "企业经营动态与融资台账（4-Sheet Excel）", "path": str(xlsx_path)},
+        {"kind": "pulse_html", "title": "企业经营脉搏与资本动向看板（HTML）", "path": str(html_path)},
+    ]
+    payload["deliverables"] = deliverables
+    return deliverables
 
 # Enterprise-operation MCP tools.
 T_FUZZY = "operation_insight_fuzzy_search"
@@ -356,9 +390,11 @@ def build_subject(raw: str, resolved: Mapping[str, Any], keyword_type: str) -> D
 
 
 def build_caliber(subject: Mapping[str, Any]) -> Dict[str, Any]:
+    kw_labels = {"name": "企业名称", "socialCreditCode": "统一社会信用代码", "regNumber": "注册号", "nameId": "企业ID"}
+    kw_cn = kw_labels.get(str(subject.get("keywordType") or "name"), str(subject.get("keywordType") or "企业名称"))
     return {
         "match_target": subject.get("enterprise") or subject.get("match_raw"),
-        "match_type": f"企业经营分析数据按企业主体匹配（keywordType={subject.get('keywordType', 'name')}）",
+        "match_type": f"企业经营分析数据按企业主体匹配（匹配依据：{kw_cn}）",
         "data_scope": "产品标签、公司趋势标签、品牌概况、经营规模、企业排名、融资信息、税务资质、相似项目、舆情情感统计",
         "products": ["产品标签", "公司趋势标签", "品牌概况", "经营规模", "企业排名", "融资信息", "税务资质", "相似项目", "舆情情感统计"],
         "limit": "数据来自企业经营分析公开数据源；少量字段可能存在更新延迟。",
@@ -1152,7 +1188,15 @@ def _assemble(subject: Mapping[str, Any], core: Mapping[str, Any], metrics: Sequ
 
 
 @paid_call_scope
-def build_payload(raw: str, keyword_type: str, page_size: int, max_pages: Optional[int] = 1) -> Dict[str, Any]:
+def build_payload(
+    raw: str,
+    keyword_type: str,
+    page_size: int,
+    max_pages: Optional[int] = 1,
+    *,
+    deep_probe: bool = False,
+    probe_top: int = 10,
+) -> Dict[str, Any]:
     if isinstance(max_pages, bool) or not isinstance(max_pages, int) or max_pages < 1:
         raise ValueError("max_pages 必须为正整数")
     resolved = resolve_enterprise_name(raw)
@@ -1172,6 +1216,13 @@ def build_payload(raw: str, keyword_type: str, page_size: int, max_pages: Option
     similar = _collect_detail_pages(T_SIMILAR_PROJECTS, {**mk_args, "pageIndex": 1, "pageSize": min(page_size, 10)}, max_pages)
     sentiment = _safe_call(T_NEWS_SENTIMENT, mk_args)
 
+    # First step after MCP retrieval: deduplicate & validate dates/amounts
+    rankings, rk_aud = clean_operation_payload(rankings, dataset="企业排名", key_fields=("listName", "rank", "year"))
+    financing, fn_aud = clean_operation_payload(financing, dataset="融资历程", key_fields=("financingDate", "round", "financingAmount"), date_fields=("financingDate", "pubTime"))
+    tax, tx_aud = clean_operation_payload(tax, dataset="税务资质", key_fields=("qualificationName", "taxpayerId", "validFrom"))
+    similar, sm_aud = clean_operation_payload(similar, dataset="相似项目", key_fields=("projectName", "enterpriseName"))
+    data_hygiene = summarize_hygiene([rk_aud, fn_aud, tx_aud, sm_aud])
+
     subject = build_subject(raw, resolved, keyword_type)
     core = build_core_analysis(
         product_tags, company_trends, brand, scale, rankings, financing, tax, similar, sentiment
@@ -1180,7 +1231,16 @@ def build_payload(raw: str, keyword_type: str, page_size: int, max_pages: Option
     _derive_core_metrics(metrics, core if isinstance(core, dict) else {})
     report = _assemble(subject, core, metrics, dry_run=False)
     report = attach_pagination(report, {"企业排名": rankings, "相似项目": similar})
-    return _attach_call_status(report, {"产品标签": product_tags, "趋势标签": company_trends, "品牌概况": brand, "经营规模": scale, "企业排名": rankings, "融资信息": financing, "税务资质": tax, "相似项目": similar, "舆情统计": sentiment})
+    report = _attach_call_status(report, {"产品标签": product_tags, "趋势标签": company_trends, "品牌概况": brand, "经营规模": scale, "企业排名": rankings, "融资信息": financing, "税务资质": tax, "相似项目": similar, "舆情统计": sentiment})
+    model = build_operation_pulse_model(report, dry_run=False)
+    report["core_analysis"]["operation_pulse"] = model
+    probe_res = probe_operation_capital_vs_risk(enterprise) if (deep_probe and probe_top > 0) else None
+    report["core_analysis"]["operation_forensics"] = build_operation_forensics(
+        model, probe_result=probe_res, deep_probe_enabled=bool(deep_probe), dry_run=False
+    )
+    report.setdefault("data_source", {})["enabled_modules"] = {"deep_probe_enabled": bool(deep_probe)}
+    report["data_source"]["data_hygiene"] = data_hygiene
+    return synthesize_operation_conclusions(report)
 
 
 # --------------------------------------------------------------------------- #
@@ -1197,24 +1257,51 @@ def main() -> None:
     parser.add_argument("--output", help="输出 JSON 路径；省略则打印到 stdout")
     parser.add_argument("--report-output", help="同时输出 HTML 报告（.html）与 Markdown 报告（.md）")
     parser.add_argument("--pdf-output", help="额外输出 PDF 报告（.pdf）；需要 Playwright + Chromium")
+    parser.add_argument("--probe-top", type=int, default=10, help="L4跨工商与风控资本背离穿透上限（默认10）")
+    parser.add_argument("--no-deep-probe", action="store_true", help="关闭L4跨工商/风控资本背离核验（交付物中直接隐藏L4板块）")
+    parser.add_argument("--no-deliverables", action="store_true", help="跳过生成经营动态 Excel 与资本脉搏看板 HTML")
     args = parser.parse_args()
 
     if not 1 <= args.page_size <= 10:
         parser.error("--page-size 必须在 1 到 10 之间")
     if args.max_pages < 1:
         parser.error("--max-pages 必须为正整数")
+    deep_on = not args.no_deep_probe
     if args.dry_run:
         payload = build_dry_run_payload(args.enterprise, args.keyword_type)
+        ca = payload.get("core_analysis") or {}
+        _, a1 = clean_operation_payload(ca.get("enterprise_rankings") or [], dataset="企业排名", key_fields=("榜单名称", "排名", "发布年份"))
+        _, a2 = clean_operation_payload(ca.get("financing_info") or [], dataset="融资历程", key_fields=("融资时间", "融资轮次", "融资金额"))
+        model = build_operation_pulse_model(payload, dry_run=True)
+        payload.setdefault("core_analysis", {})["operation_pulse"] = model
+        payload["core_analysis"]["operation_forensics"] = build_operation_forensics(
+            model, deep_probe_enabled=deep_on, dry_run=True
+        )
+        payload.setdefault("data_source", {})["data_hygiene"] = summarize_hygiene([a1, a2])
+        payload["data_source"]["enabled_modules"] = {"deep_probe_enabled": deep_on}
     else:
-        payload = build_payload(args.enterprise, args.keyword_type, args.page_size, args.max_pages)
+        payload = build_payload(
+            args.enterprise, args.keyword_type, args.page_size, args.max_pages,
+            deep_probe=deep_on, probe_top=max(0, args.probe_top),
+        )
 
+    payload = synthesize_operation_conclusions(payload)
     payload = prepare_draft(payload)
+
+    if not args.no_deliverables:
+        deliv_dir = None
+        if args.report_output:
+            deliv_dir = pathlib.Path(args.report_output).expanduser().parent
+        elif args.output:
+            deliv_dir = pathlib.Path(args.output).expanduser().parent
+        if deliv_dir is not None:
+            generate_deliverables(payload, deliv_dir)
 
     if args.output:
         out = pathlib.Path(args.output).expanduser()
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(json_dumps(payload, pretty=True), encoding="utf-8")
-        print_json({"ok": True, "json": str(out), "dry_run": args.dry_run})
+        print_json({"ok": True, "json": str(out), "dry_run": args.dry_run, "deliverables": payload.get("deliverables", [])})
     else:
         print_json(payload)
 
